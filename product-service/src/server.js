@@ -66,3 +66,12 @@ app.post("/products", (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
     console.log(`Product Service running on port ${PORT}`);
 });
+
+// Service information
+app.get("/info", (req, res) => {
+    res.json({
+        service: "Product Service",
+        version: "1.0.0",
+        environment: process.env.NODE_ENV || "development"
+    });
+});
