@@ -2,7 +2,14 @@
 pipeline {
     agent any
 
+    environment {
+        AWS_REGION = 'us-west-2'
+        AWS_ACCOUNT_ID = '765959262924'
+        ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+    }
+
     stages {
+
         stage('Checkout') {
             steps {
                 echo 'Checking out source code...'
@@ -95,11 +102,44 @@ pipeline {
                 '''
             }
         }
+
+        stage('Login to AWS ECR') {
+            steps {
+                echo 'Authenticating Jenkins with Amazon ECR...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'aws-access-key-id',
+                        variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                        credentialsId: 'aws-secret-access-key',
+                        variable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -o pipefail
+
+                        docker run --rm \
+                          -e AWS_ACCESS_KEY_ID \
+                          -e AWS_SECRET_ACCESS_KEY \
+                          amazon/aws-cli:2 \
+                          ecr get-login-password \
+                          --region "$AWS_REGION" \
+                        | docker login \
+                          --username AWS \
+                          --password-stdin \
+                          "$ECR_REGISTRY"
+                    '''
+                }
+            }
+        }
     }
 
     post {
         success {
-            echo 'All Docker images built, verified, and passed the Trivy security scan!'
+            echo 'Docker images built, verified, passed Trivy scan, and authenticated with AWS ECR!'
         }
 
         failure {
