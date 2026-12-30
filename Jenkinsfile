@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -7,6 +8,7 @@ pipeline {
         ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
         IMAGE_TAG = '1.0.0'
         GIT_BRANCH_NAME = 'develop'
+        AWS_CLI_IMAGE = 'amazon/aws-cli:2.34.0'
     }
 
     stages {
@@ -21,6 +23,7 @@ pipeline {
         stage('Verify Project') {
             steps {
                 echo 'Verifying microservices project...'
+
                 sh '''
                     pwd
                     ls -la
@@ -60,11 +63,13 @@ pipeline {
                 sh '''
                     set -e
 
-                    docker image inspect ecommerce-user-service:${IMAGE_TAG}
-                    docker image inspect ecommerce-auth-service:${IMAGE_TAG}
-                    docker image inspect ecommerce-product-service:${IMAGE_TAG}
-                    docker image inspect ecommerce-order-service:${IMAGE_TAG}
-                    docker image inspect ecommerce-payment-service:${IMAGE_TAG}
+                    docker image inspect ecommerce-user-service:${IMAGE_TAG} > /dev/null
+                    docker image inspect ecommerce-auth-service:${IMAGE_TAG} > /dev/null
+                    docker image inspect ecommerce-product-service:${IMAGE_TAG} > /dev/null
+                    docker image inspect ecommerce-order-service:${IMAGE_TAG} > /dev/null
+                    docker image inspect ecommerce-payment-service:${IMAGE_TAG} > /dev/null
+
+                    echo "All five Docker images verified successfully."
                 '''
             }
         }
@@ -92,6 +97,8 @@ pipeline {
                           --exit-code 1 \
                           "$IMAGE"
                     done
+
+                    echo "All five images passed Trivy security scanning."
                 '''
             }
         }
@@ -113,19 +120,31 @@ pipeline {
                     sh '''
                         set +x
                         set -e
-                        set -o pipefail
 
-                        docker run --rm \
-                          -e AWS_ACCESS_KEY_ID \
-                          -e AWS_SECRET_ACCESS_KEY \
-                          amazon/aws-cli:2 \
-                          --no-cli-pager \
-                          ecr get-login-password \
-                          --region "$AWS_REGION" \
-                        | docker login \
-                          --username AWS \
-                          --password-stdin \
-                          "$ECR_REGISTRY"
+                        echo "Getting ECR authentication token..."
+
+                        AWS_PASSWORD=$(docker run --rm \
+                            -e AWS_ACCESS_KEY_ID \
+                            -e AWS_SECRET_ACCESS_KEY \
+                            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+                            "$AWS_CLI_IMAGE" \
+                            --no-cli-pager \
+                            ecr get-login-password \
+                            --region "$AWS_REGION")
+
+                        if [ -z "$AWS_PASSWORD" ]; then
+                            echo "ERROR: AWS ECR password is empty."
+                            exit 1
+                        fi
+
+                        echo "$AWS_PASSWORD" | docker login \
+                            --username AWS \
+                            --password-stdin \
+                            "$ECR_REGISTRY"
+
+                        unset AWS_PASSWORD
+
+                        echo "Successfully logged in to Amazon ECR."
                     '''
                 }
             }
@@ -155,6 +174,8 @@ pipeline {
 
                         docker push "$ECR_IMAGE"
                     done
+
+                    echo "All five images pushed successfully."
                 '''
             }
         }
