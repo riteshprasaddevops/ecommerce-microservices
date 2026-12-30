@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -30,13 +31,9 @@ pipeline {
 
                 sh '''
                     docker build -t ecommerce-user-service:1.0.0 ./user-service
-
                     docker build -t ecommerce-auth-service:1.0.0 ./auth-service
-
                     docker build -t ecommerce-product-service:1.0.0 ./product-service
-
                     docker build -t ecommerce-order-service:1.0.0 ./order-service
-
                     docker build -t ecommerce-payment-service:1.0.0 ./payment-service
                 '''
             }
@@ -55,15 +52,58 @@ pipeline {
                 '''
             }
         }
+
+        stage('Trivy Security Scan') {
+            steps {
+                echo 'Scanning all Docker images for HIGH and CRITICAL vulnerabilities...'
+
+                sh '''
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      aquasec/trivy:latest image \
+                      --severity HIGH,CRITICAL \
+                      --exit-code 1 \
+                      ecommerce-user-service:1.0.0
+
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      aquasec/trivy:latest image \
+                      --severity HIGH,CRITICAL \
+                      --exit-code 1 \
+                      ecommerce-auth-service:1.0.0
+
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      aquasec/trivy:latest image \
+                      --severity HIGH,CRITICAL \
+                      --exit-code 1 \
+                      ecommerce-product-service:1.0.0
+
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      aquasec/trivy:latest image \
+                      --severity HIGH,CRITICAL \
+                      --exit-code 1 \
+                      ecommerce-order-service:1.0.0
+
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      aquasec/trivy:latest image \
+                      --severity HIGH,CRITICAL \
+                      --exit-code 1 \
+                      ecommerce-payment-service:1.0.0
+                '''
+            }
+        }
     }
 
     post {
         success {
-            echo 'All five Docker images built successfully!'
+            echo 'All Docker images built, verified, and passed the Trivy security scan!'
         }
 
         failure {
-            echo 'Pipeline failed. Check the console output.'
+            echo 'Pipeline failed. Check the Console Output for details.'
         }
     }
 }
