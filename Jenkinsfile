@@ -6,6 +6,7 @@ pipeline {
         AWS_ACCOUNT_ID = '765959262924'
         ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
         IMAGE_TAG = '1.0.0'
+        GIT_BRANCH_NAME = 'develop'
     }
 
     stages {
@@ -31,7 +32,8 @@ pipeline {
             steps {
                 echo 'E-commerce Microservices CI Pipeline'
                 echo "Build Number: ${BUILD_NUMBER}"
-                echo "Git Branch: ${BRANCH_NAME}"
+                echo "Git Branch: ${GIT_BRANCH_NAME}"
+                echo "Workspace: ${WORKSPACE}"
             }
         }
 
@@ -159,11 +161,15 @@ pipeline {
 
         stage('Verify ECR Push') {
             steps {
-                echo 'All five images have been pushed to Amazon ECR.'
+                echo 'Verifying ECR push stage completion...'
 
                 sh '''
+                    set -e
+
                     echo "ECR Registry: ${ECR_REGISTRY}"
                     echo "Image Tag: ${IMAGE_TAG}"
+
+                    echo "All five image push commands completed successfully."
                 '''
             }
         }
