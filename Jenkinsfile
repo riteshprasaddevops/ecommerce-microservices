@@ -15,6 +15,9 @@ pipeline {
         HELM_CHART_PATH = './ecommerce'
         HELM_CHART_NAME = 'ecommerce'
         HELM_ECR_REPOSITORY = 'ecommerce-helm'
+
+        HELM_RELEASE_NAME = 'ecommerce-user'
+        K8S_NAMESPACE = 'ecommerce'
     }
 
     stages {
@@ -48,7 +51,7 @@ pipeline {
 
         stage('Build Information') {
             steps {
-                echo 'E-commerce Microservices CI Pipeline'
+                echo 'E-commerce Microservices CI/CD Pipeline'
                 echo "Build Number: ${BUILD_NUMBER}"
                 echo "Git Branch: ${GIT_BRANCH_NAME}"
                 echo "Workspace: ${WORKSPACE}"
@@ -361,17 +364,191 @@ pipeline {
                 }
             }
         }
+
+        // CD STAGE 1: Refresh Kubernetes ECR image pull secret
+        stage('Refresh Kubernetes ECR Secret') {
+            steps {
+                echo 'Refreshing Kubernetes ECR authentication secret...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'aws-access-key-id',
+                        variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                        credentialsId: 'aws-secret-access-key',
+                        variable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -e
+
+                        echo "Getting fresh ECR authentication token..."
+
+                        ECR_PASSWORD=$(docker run --rm \
+                            -e AWS_ACCESS_KEY_ID \
+                            -e AWS_SECRET_ACCESS_KEY \
+                            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+                            "$AWS_CLI_IMAGE" \
+                            --no-cli-pager \
+                            ecr get-login-password \
+                            --region "$AWS_REGION")
+
+                        if [ -z "$ECR_PASSWORD" ]; then
+                            echo "ERROR: ECR authentication token is empty."
+                            exit 1
+                        fi
+
+                        echo "Updating Kubernetes image pull secret..."
+
+                        kubectl create secret docker-registry ecr-registry-secret \
+                            --namespace "$K8S_NAMESPACE" \
+                            --docker-server="$ECR_REGISTRY" \
+                            --docker-username=AWS \
+                            --docker-password="$ECR_PASSWORD" \
+                            --dry-run=client \
+                            -o yaml | kubectl apply -f -
+
+                        unset ECR_PASSWORD
+
+                        echo "Kubernetes ECR secret refreshed successfully."
+                    '''
+                }
+            }
+        }
+
+        // CD STAGE 2: Deploy Helm chart to Kubernetes
+        stage('Deploy to Kubernetes') {
+            steps {
+                echo 'Deploying E-commerce microservices to Kubernetes...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'aws-access-key-id',
+                        variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                        credentialsId: 'aws-secret-access-key',
+                        variable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -e
+
+                        CHART_VERSION=$(awk '$1 == "version:" {print $2}' ecommerce/Chart.yaml)
+
+                        echo "Helm chart version: ${CHART_VERSION}"
+                        echo "Kubernetes namespace: ${K8S_NAMESPACE}"
+                        echo "Helm release: ${HELM_RELEASE_NAME}"
+
+                        echo "Getting ECR authentication token..."
+
+                        AWS_PASSWORD=$(docker run --rm \
+                            -e AWS_ACCESS_KEY_ID \
+                            -e AWS_SECRET_ACCESS_KEY \
+                            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+                            "$AWS_CLI_IMAGE" \
+                            --no-cli-pager \
+                            ecr get-login-password \
+                            --region "$AWS_REGION")
+
+                        if [ -z "$AWS_PASSWORD" ]; then
+                            echo "ERROR: AWS ECR password is empty."
+                            exit 1
+                        fi
+
+                        echo "Logging Helm into Amazon ECR OCI..."
+
+                        echo "$AWS_PASSWORD" | helm registry login \
+                            --username AWS \
+                            --password-stdin \
+                            "$ECR_REGISTRY"
+
+                        unset AWS_PASSWORD
+
+                        echo "Deploying Helm chart to Kubernetes..."
+
+                        helm upgrade --install "$HELM_RELEASE_NAME" \
+                            "oci://${ECR_REGISTRY}/${HELM_ECR_REPOSITORY}/${HELM_CHART_NAME}" \
+                            --version "$CHART_VERSION" \
+                            --namespace "$K8S_NAMESPACE" \
+                            --create-namespace \
+                            --wait \
+                            --timeout 5m
+
+                        echo "Helm deployment completed successfully."
+                    '''
+                }
+            }
+        }
+
+        // CD STAGE 3: Verify Kubernetes deployment
+        stage('Verify Kubernetes Deployment') {
+            steps {
+                echo 'Verifying Kubernetes microservice deployments...'
+
+                sh '''
+                    set -e
+
+                    echo "Checking rollout status of all five services..."
+
+                    for service in user auth product order payment
+                    do
+                        DEPLOYMENT="ecommerce-user-${service}-service"
+
+                        echo "======================================"
+                        echo "Checking ${DEPLOYMENT}"
+                        echo "======================================"
+
+                        kubectl rollout status \
+                            "deployment/${DEPLOYMENT}" \
+                            --namespace "$K8S_NAMESPACE" \
+                            --timeout=180s
+                    done
+
+                    echo "======================================"
+                    echo "Kubernetes Deployments"
+                    echo "======================================"
+
+                    kubectl get deployments -n "$K8S_NAMESPACE"
+
+                    echo "======================================"
+                    echo "Kubernetes Pods"
+                    echo "======================================"
+
+                    kubectl get pods -n "$K8S_NAMESPACE"
+
+                    echo "======================================"
+                    echo "Helm Release Status"
+                    echo "======================================"
+
+                    helm status "$HELM_RELEASE_NAME" \
+                        --namespace "$K8S_NAMESPACE"
+
+                    echo "All five microservices deployed and verified successfully."
+                '''
+            }
+        }
     }
 
     post {
         success {
             echo '''
             SUCCESS:
+
+            CI:
             1. All five Docker images built successfully.
             2. All five images passed Trivy security scanning.
             3. All five Docker images pushed and verified in AWS ECR.
             4. Helm chart validated and packaged successfully.
             5. Helm chart pushed and verified in AWS ECR OCI.
+
+            CD:
+            6. Kubernetes ECR image pull secret refreshed.
+            7. Helm chart deployed to Kubernetes.
+            8. All five Kubernetes deployments verified successfully.
             '''
         }
 
@@ -380,7 +557,7 @@ pipeline {
         }
 
         always {
-            echo 'E-commerce Microservices CI Pipeline execution completed.'
+            echo 'E-commerce Microservices CI/CD Pipeline execution completed.'
         }
     }
 }
