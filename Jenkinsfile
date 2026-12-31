@@ -6,9 +6,15 @@ pipeline {
         AWS_REGION = 'us-west-2'
         AWS_ACCOUNT_ID = '765959262924'
         ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
         IMAGE_TAG = '1.0.0'
         GIT_BRANCH_NAME = 'develop'
+
         AWS_CLI_IMAGE = 'amazon/aws-cli:2.34.0'
+
+        HELM_CHART_PATH = './ecommerce'
+        HELM_CHART_NAME = 'ecommerce'
+        HELM_ECR_REPOSITORY = 'ecommerce-helm'
     }
 
     stages {
@@ -25,8 +31,17 @@ pipeline {
                 echo 'Verifying microservices project...'
 
                 sh '''
+                    set -e
+
                     pwd
                     ls -la
+
+                    echo "Checking Helm chart directory..."
+
+                    test -f ecommerce/Chart.yaml
+                    test -f ecommerce/values.yaml
+
+                    echo "Project structure verified."
                 '''
             }
         }
@@ -182,27 +197,186 @@ pipeline {
 
         stage('Verify ECR Push') {
             steps {
-                echo 'Verifying ECR push stage completion...'
+                echo 'Verifying ECR image publishing...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'aws-access-key-id',
+                        variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                        credentialsId: 'aws-secret-access-key',
+                        variable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -e
+
+                        for service in user auth product order payment
+                        do
+                            REPOSITORY="ecommerce-${service}-service"
+
+                            echo "Verifying ${REPOSITORY}..."
+
+                            docker run --rm \
+                                -e AWS_ACCESS_KEY_ID \
+                                -e AWS_SECRET_ACCESS_KEY \
+                                -e AWS_DEFAULT_REGION="$AWS_REGION" \
+                                "$AWS_CLI_IMAGE" \
+                                --no-cli-pager \
+                                ecr describe-images \
+                                --repository-name "$REPOSITORY" \
+                                --image-ids imageTag="$IMAGE_TAG" \
+                                --region "$AWS_REGION" \
+                                > /dev/null
+                        done
+
+                        echo "All five images verified in Amazon ECR."
+                    '''
+                }
+            }
+        }
+
+        stage('Validate and Package Helm Chart') {
+            steps {
+                echo 'Validating and packaging Helm chart...'
 
                 sh '''
                     set -e
 
-                    echo "ECR Registry: ${ECR_REGISTRY}"
-                    echo "Image Tag: ${IMAGE_TAG}"
+                    echo "Checking Helm version..."
+                    helm version
 
-                    echo "All five image push commands completed successfully."
+                    echo "Linting Helm chart..."
+                    helm lint "$HELM_CHART_PATH"
+
+                    CHART_VERSION=$(awk '$1 == "version:" {print $2}' ecommerce/Chart.yaml)
+
+                    if [ -z "$CHART_VERSION" ]; then
+                        echo "ERROR: Helm chart version not found."
+                        exit 1
+                    fi
+
+                    echo "Packaging Helm chart version: ${CHART_VERSION}"
+
+                    helm package "$HELM_CHART_PATH" --destination .
+
+                    test -f "${HELM_CHART_NAME}-${CHART_VERSION}.tgz"
+
+                    echo "Helm chart packaged successfully."
                 '''
+            }
+        }
+
+        stage('Push Helm Chart to ECR') {
+            steps {
+                echo 'Publishing Helm chart to Amazon ECR OCI repository...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'aws-access-key-id',
+                        variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                        credentialsId: 'aws-secret-access-key',
+                        variable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -e
+
+                        CHART_VERSION=$(awk '$1 == "version:" {print $2}' ecommerce/Chart.yaml)
+
+                        echo "Getting ECR authentication token..."
+
+                        AWS_PASSWORD=$(docker run --rm \
+                            -e AWS_ACCESS_KEY_ID \
+                            -e AWS_SECRET_ACCESS_KEY \
+                            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+                            "$AWS_CLI_IMAGE" \
+                            --no-cli-pager \
+                            ecr get-login-password \
+                            --region "$AWS_REGION")
+
+                        if [ -z "$AWS_PASSWORD" ]; then
+                            echo "ERROR: AWS ECR password is empty."
+                            exit 1
+                        fi
+
+                        echo "$AWS_PASSWORD" | helm registry login \
+                            --username AWS \
+                            --password-stdin \
+                            "$ECR_REGISTRY"
+
+                        unset AWS_PASSWORD
+
+                        echo "Pushing Helm chart version ${CHART_VERSION}..."
+
+                        helm push \
+                            "${HELM_CHART_NAME}-${CHART_VERSION}.tgz" \
+                            "oci://${ECR_REGISTRY}/${HELM_ECR_REPOSITORY}"
+
+                        echo "Helm chart pushed successfully."
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Helm Chart in ECR') {
+            steps {
+                echo 'Verifying Helm chart publishing...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'aws-access-key-id',
+                        variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                        credentialsId: 'aws-secret-access-key',
+                        variable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -e
+
+                        CHART_VERSION=$(awk '$1 == "version:" {print $2}' ecommerce/Chart.yaml)
+
+                        docker run --rm \
+                            -e AWS_ACCESS_KEY_ID \
+                            -e AWS_SECRET_ACCESS_KEY \
+                            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+                            "$AWS_CLI_IMAGE" \
+                            --no-cli-pager \
+                            ecr describe-images \
+                            --repository-name "${HELM_ECR_REPOSITORY}/${HELM_CHART_NAME}" \
+                            --image-ids imageTag="$CHART_VERSION" \
+                            --region "$AWS_REGION" \
+                            > /dev/null
+
+                        echo "Helm chart ${HELM_CHART_NAME}:${CHART_VERSION} verified in ECR."
+                    '''
+                }
             }
         }
     }
 
     post {
         success {
-            echo 'SUCCESS: All five Docker images built, verified, passed Trivy security scanning, and pushed to Amazon ECR!'
+            echo '''
+            SUCCESS:
+            1. All five Docker images built successfully.
+            2. All five images passed Trivy security scanning.
+            3. All five Docker images pushed and verified in AWS ECR.
+            4. Helm chart validated and packaged successfully.
+            5. Helm chart pushed and verified in AWS ECR OCI.
+            '''
         }
 
         failure {
-            echo 'FAILURE: Pipeline failed. Check the Console Output for details.'
+            echo 'FAILURE: Pipeline failed. Check Console Output for details.'
         }
 
         always {
